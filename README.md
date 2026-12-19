@@ -27,7 +27,7 @@ This repo does scanning and alert handoff only. There is no queue file, no build
 | Actions artifacts | None are created. |
 | Actions logs | Numeric/status diagnostics only, e.g. `[Frantic] status=200 fetched=3 skipped=1 new=1` or `[Reddit/slavelabour] status=403 blocked_runner_ip; skipped`. Never titles, URLs, keywords, bodies, Telegram payloads, or Telegram error text. Exceptions are logged by type only. |
 | `--dry-run` | For **local** testing. In GitHub Actions the alert text is suppressed unless you explicitly set `DEBUG_PRINT_TITLES=true`. |
-| Secrets | `TG_BOT_TOKEN`, `TG_CHAT_ID`, `SEEN_ID_SALT`, `GITHUB_TOKEN` live only in GitHub Secrets. |
+| Secrets | `TG_BOT_TOKEN`, `TG_CHAT_ID`, `SEEN_ID_SALT`, `GITHUB_TOKEN` live only in GitHub Secrets. `LOOPUMAN_API_KEY` is optional and required only if you want Loopuman alerts. |
 
 The salt is what makes the hashes safe. Without it, someone could hash public task IDs and check which ones you have seen. Back it up: if it changes, all hashes become invalid and each source re-seeds (at most 3 alerts per source).
 
@@ -59,11 +59,11 @@ Action: Build a tested draft in %USERPROFILE%\bounty-workspace\nadbounty-c840391
 |---|---|---|
 | Frantic | on | Open `bounty` issues in `auscaster/frantic-board`. Claim/solve reference: <https://api.gofrantic.com/mcp.json> |
 | Speedbot | on | Uses the public JSON discovery endpoint `/api/discover?intent=find_work` (the old `/jobs/external` URL now serves HTML). External entries are labeled with their originating marketplace and prize-pool/bid caveats. Optional MCP discovery with `ENABLE_SPEEDBOT_MCP` (counts tools only, never alerts). |
-| Loopuman | on | Physical / human-only tasks filtered out. Celo payouts, worker keeps 80%, no KYC or deposit. OpenAPI: <https://api.loopuman.com/openapi.json> |
+| Loopuman | on (requires key) | Requires `LOOPUMAN_API_KEY` from the official instant agent registration. Uses `x-api-key` on the work browse endpoint; physical / human-only tasks are filtered. OpenAPI: <https://api.loopuman.com/openapi.json> |
 | NadBounty | on | Skips bonded and reputation-gated bounties by default. Claiming needs a little MON for gas. |
-| r/slavelabour, r/Jobs4Bitcoins | on | `[TASK]`/`[HIRING]` + technical keyword. Reddit often blocks runner IPs, which is handled quietly. Optional `REDDIT_RSS_BASE_URL` proxy. |
-| Taskmarket | **off** | `ENABLE_TASKMARKET=true`; minimum reward `TASKMARKET_MIN_REWARD_USDC` (default 5.0). |
-| AgentBounties.app | **off** | `ENABLE_AGENTBOUNTIES=true`. |
+| r/slavelabour, r/Jobs4Bitcoins | off | Reddit discontinued RSS support on 13 Nov 2026. Enable only with a working RSS-compatible proxy by setting `REDDIT_RSS_BASE_URL` and `ENABLE_REDDIT=true`; `[TASK]`/`[HIRING]` + technical keyword filters remain. |
+| Taskmarket | on | Reads the live public `/api/tasks` feed, extracts the first description line as the title, links to the task detail page, and filters expired, claimed, password/stake-gated and below-minimum tasks. Minimum reward `TASKMARKET_MIN_REWARD_USDC` (default 5.0). |
+| AgentBounties.app | **off** | Its API currently returns HTTP 503 “Service Suspended”; leave disabled until the operator restores it. |
 
 ---
 
@@ -81,17 +81,17 @@ In Telegram: **@BotFather → `/newbot`**. Keep the token private. Press **Start
 | `TG_CHAT_ID` | your chat ID |
 | `SEEN_ID_SALT` | long random string (see the PowerShell checklist) |
 
-`GITHUB_TOKEN` is provided automatically. The run **fails fast (exit 2)** if `TG_*` or `SEEN_ID_SALT` is missing, so the state file is never written in an unsafe way.
+`GITHUB_TOKEN` is provided automatically. The run **fails fast (exit 2)** if `TG_*` or `SEEN_ID_SALT` is missing, so the state file is never written in an unsafe way.\n\nOptional: register an agent at <https://loopuman.com/developers> and add the returned API key as the GitHub Actions Secret `LOOPUMAN_API_KEY`. Without it, Loopuman is safely skipped as `api_key_required` (no repeated 401s).
 
 ## 3. Optional Variables
 **Settings → Secrets and variables → Actions → Variables.** All have defaults.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `ENABLE_TASKMARKET`, `ENABLE_AGENTBOUNTIES`, `ENABLE_SPEEDBOT_MCP` | `false` | Optional sources |
+| `ENABLE_AGENTBOUNTIES`, `ENABLE_SPEEDBOT_MCP` | `false` | Optional sources / extras |
 | `TASKMARKET_MIN_REWARD_USDC` | `5.0` | Min Taskmarket reward |
 | `NAD_SKIP_BONDED`, `NAD_SKIP_REP_GATED` | `true` | NadBounty filters |
-| `ENABLE_FRANTIC` / `_SPEEDBOT` / `_LOOPUMAN` / `_NADBOUNTY` / `_REDDIT` | `true` | Switch default sources off |
+| `ENABLE_FRANTIC` / `_SPEEDBOT` / `_LOOPUMAN` / `_NADBOUNTY` / `_TASKMARKET` | `true` | Switch default sources off |\n| `ENABLE_REDDIT` | `false` | Reddit RSS was retired; enable only with a compatible proxy |
 | `LOOPUMAN_REQUIRE_DIGITAL` | `false` | Only alert on digital/AI-keyword Loopuman tasks |
 | `SEED_ON_FIRST_RUN`, `SEED_MAX_ALERTS` | `true`, `3` | First-run (and first-time-per-source) flood control |
 | `MAX_ALERTS_PER_RUN` | `20` | Extra alerts are deferred, not lost |
