@@ -182,6 +182,7 @@ class Config:
     loopuman_require_digital: bool
     reddit_base_url: str
     reddit_user_agent: str
+    loopuman_api_key: str
 
     @classmethod
     def from_env(cls, *, dry_run_flag: bool = False) -> Config:
@@ -201,17 +202,18 @@ class Config:
             enable_speedbot=env_bool("ENABLE_SPEEDBOT", True),
             enable_loopuman=env_bool("ENABLE_LOOPUMAN", True),
             enable_nadbounty=env_bool("ENABLE_NADBOUNTY", True),
-            enable_reddit=env_bool("ENABLE_REDDIT", True),
+            enable_reddit=env_bool("ENABLE_REDDIT", False),
             enable_speedbot_mcp=env_bool("ENABLE_SPEEDBOT_MCP", False),
-            enable_taskmarket=env_bool("ENABLE_TASKMARKET", False),
+            enable_taskmarket=env_bool("ENABLE_TASKMARKET", True),
             taskmarket_min_reward_usdc=env_float("TASKMARKET_MIN_REWARD_USDC", 5.0),
             enable_agentbounties=env_bool("ENABLE_AGENTBOUNTIES", False),
             nad_skip_bonded=env_bool("NAD_SKIP_BONDED", True),
             nad_skip_rep_gated=env_bool("NAD_SKIP_REP_GATED", True),
             loopuman_require_digital=env_bool("LOOPUMAN_REQUIRE_DIGITAL", False),
-            reddit_base_url=(_env("REDDIT_RSS_BASE_URL") or "https://www.reddit.com").rstrip("/"),
+            reddit_base_url=_env("REDDIT_RSS_BASE_URL").rstrip("/"),
             reddit_user_agent=_env("REDDIT_USER_AGENT")
             or f"github-actions:opportunity-radar:1.0 ({repo})",
+            loopuman_api_key=_env("LOOPUMAN_API_KEY"),
         )
 
 
@@ -811,7 +813,13 @@ _DIGITAL_RE = kw_regex(
 
 def fetch_loopuman(ctx: Context) -> SourceReport:
     rep = SourceReport("loopuman")
-    items = fetch_json_source(ctx, rep, "https://api.loopuman.com/api/v1/work/browse")
+    if not ctx.cfg.loopuman_api_key:
+        rep.note = "api_key_required"
+        return rep
+    items = fetch_json_source(
+        ctx, rep, "https://api.loopuman.com/api/v1/work/browse",
+        headers={"x-api-key": ctx.cfg.loopuman_api_key},
+    )
 
     def blob(d: dict[str, Any]) -> str:
         return " ".join(
@@ -912,29 +920,83 @@ def nad_eligibility(d: dict[str, Any]) -> str:
 
 
 def fetch_nadbounty(ctx: Context) -> SourceReport:
+    """Resolve on-chain bounty metadata from IPFS and alert only on genuinely open work."""
     rep = SourceReport("nadbounty")
-    items = fetch_json_source(ctx, rep, "https://nadbounty.app/api/nad/bounties")
+    raw = fetch_json_source(ctx, rep, "https://nadbounty.app/api/nad/bounties")
+    if raw is None:
+        return rep
 
-    def prefilter(d: dict[str, Any]) -> str | None:
+    now = time.time()
+    metadata_cache: dict[str, dict[str, Any] | None] = {}
+    gateways = ("https://ipfs.io/ipfs/", "https://dweb.link/ipfs/")
+    for d in raw:
+        rep.fetched += 1
+        if is_positive(d.get("resolved")) or is_positive(d.get("isTaken")):
+            rep.skip("closed_or_taken")
+            continue
+        deadline = parse_ts(d.get("deadline"))
+        if deadline is not None and deadline <= now:
+            rep.skip("expired")
+            continue
         if ctx.cfg.nad_skip_bonded and nad_is_bonded(d):
-            return "worker_bond"
+            rep.skip("worker_bond")
+            continue
         if ctx.cfg.nad_skip_rep_gated and nad_is_rep_gated(d):
-            return "reputation_gated"
-        return None
+            rep.skip("reputation_gated")
+            continue
 
-    def decorate(d: dict[str, Any], item: Item) -> None:
-        item.tags = [nad_category(d), nad_mode(d), nad_eligibility(d)]
+        job_id = clean_text(d.get("jobId") or d.get("id"))
+        ipfs_ref = clean_text(d.get("ipfsDescHash"))
+        if ipfs_ref.startswith("ipfs://"):
+            ipfs_ref = ipfs_ref[7:]
+        metadata = metadata_cache.get(ipfs_ref)
+        if ipfs_ref not in metadata_cache:
+            metadata = None
+            if ipfs_ref:
+                for gateway in gateways:
+                    try:
+                        response = ctx.http.request("GET", gateway + ipfs_ref)
+                    except requests.RequestException:
+                        continue
+                    if response.status_code != 200:
+                        continue
+                    try:
+                        candidate = response.json()
+                    except ValueError:
+                        continue
+                    if isinstance(candidate, dict):
+                        metadata = candidate
+                        break
+            metadata_cache[ipfs_ref] = metadata
+
+        title = truncate(clean_text((metadata or {}).get("title")), 200)
+        description = clean_text((metadata or {}).get("description"))
+        if not title:
+            title = f"NadBounty #{job_id}" if job_id else ""
+        if not title:
+            rep.skip("no_title")
+            continue
+
+        reward = format_reward(d.get("reward"), currency="USDC", network="Monad", usdc_raw=True)
+        tags = [nad_category(d), nad_mode(d), nad_eligibility(d)]
         if nad_is_bonded(d):
-            item.tags.append("bond")
+            tags.append("bond")
         if nad_is_rep_gated(d):
-            item.tags.append("rep-gated")
-
-    collect_generic(
-        rep, items or [], source="nadbounty", badge="[NadBounty]", default_url="https://nadbounty.app",
-        currency="USDC", network="Monad", usdc_raw=True,
-        notes=("Claiming requires a tiny amount of MON for gas (Monad mainnet).",),
-        prefilter=prefilter, decorate=decorate,
-    )
+            tags.append("rep-gated")
+        notes = ["Claiming requires a small amount of MON for gas (Monad mainnet)."]
+        if description:
+            notes.append(truncate(description, 700))
+        elif ipfs_ref:
+            notes.append("Task description could not be loaded from IPFS; open the source link for details.")
+        if is_positive(d.get("contest")):
+            notes.append("Contest: reward is paid to selected winner(s), not every entrant.")
+        rep.items.append(Item(
+            source="nadbounty", badge="[NadBounty]", uid=job_id or ipfs_ref,
+            title=title, url=f"https://nadbounty.app/bounty/{job_id}" if job_id else "https://nadbounty.app",
+            reward=reward, tags=tags, notes=notes, created_ts=None,
+        ))
+    if not rep.items and not rep.note:
+        rep.note = "no_open_bounties" if rep.fetched else "no_items"
     return rep
 
 
@@ -975,6 +1037,9 @@ def parse_feed(content: bytes) -> list[dict[str, Any]]:
 
 def fetch_reddit_feed(ctx: Context, name: str, badge: str, subreddit: str) -> SourceReport:
     rep = SourceReport(name)
+    if not ctx.cfg.reddit_base_url:
+        rep.note = "rss_retired_proxy_required"
+        return rep
     url = f"{ctx.cfg.reddit_base_url}/r/{subreddit}/new/.rss"
     resp = ctx.http.request(
         "GET", url,
@@ -1025,32 +1090,64 @@ def fetch_reddit_feed(ctx: Context, name: str, badge: str, subreddit: str) -> So
 
 
 def fetch_taskmarket(ctx: Context) -> SourceReport:
+    """Normalize Taskmarket's live API schema (description-first titles, raw USDC units)."""
     rep = SourceReport("taskmarket")
-    items = fetch_json_source(ctx, rep, "https://api.taskmarket.dev/api/tasks", params={"status": "open"})
-    minimum = ctx.cfg.taskmarket_min_reward_usdc
-
-    def prefilter(d: dict[str, Any]) -> str | None:
-        amount = usdc_amount(pick(d, REWARD_KEYS))
-        if amount is None:
-            return "no_parseable_reward"
-        return "below_min_reward" if amount < minimum else None
-
-    def decorate(d: dict[str, Any], item: Item) -> None:
-        category = category_text(d)
-        if category:
-            item.tags = [truncate(category, 60)]
-
-    collect_generic(
-        rep, items or [], source="taskmarket", badge="[Taskmarket]", default_url="https://taskmarket.dev",
-        currency="USDC", network="Base", usdc_raw=True,
-        notes=("Note: registering identity on Taskmarket requires 0.001 USDC on Base (x402).",),
-        prefilter=prefilter, decorate=decorate,
+    raw = fetch_json_source(
+        ctx, rep, "https://api.taskmarket.dev/api/tasks",
+        params={"status": "open", "limit": 50},
     )
-    if rep.skipped.get("no_parseable_reward"):
-        log.warning(
-            "source=taskmarket: %d task(s) had no parseable reward and were skipped (schema change?)",
-            rep.skipped["no_parseable_reward"],
-        )
+    if raw is None:
+        return rep
+    minimum = ctx.cfg.taskmarket_min_reward_usdc
+    for d in raw:
+        rep.fetched += 1
+        status = clean_text(d.get("status")).lower()
+        if status and status != "open":
+            rep.skip("not_open")
+            continue
+        if is_positive(d.get("stakeRequired")) or is_positive((d.get("terms") or {}).get("stakeRequired") if isinstance(d.get("terms"), dict) else False):
+            rep.skip("stake_required")
+            continue
+        if is_positive(d.get("hasAccessPassword")):
+            rep.skip("password_restricted")
+            continue
+        if clean_text(d.get("claimedBy")):
+            rep.skip("claimed")
+            continue
+        expiry = parse_ts(d.get("expiryTime"))
+        if expiry is not None and expiry <= time.time():
+            rep.skip("expired")
+            continue
+        amount = usdc_amount(d.get("reward"))
+        if amount is None:
+            rep.skip("no_parseable_reward")
+            continue
+        if amount < minimum:
+            rep.skip("below_min_reward")
+            continue
+        description = clean_text(d.get("description"))
+        title = truncate(clean_text(d.get("title") or d.get("name")) or (description.split("\\n", 1)[0] if description else ""), 200)
+        if not title:
+            rep.skip("no_title")
+            continue
+        task_id = clean_text(d.get("id"))
+        if not task_id:
+            rep.skip("no_id")
+            continue
+        tags = [clean_text(d.get("mode"))] if clean_text(d.get("mode")) else []
+        tags.extend(clean_text(x) for x in (d.get("tags") or []) if clean_text(x))
+        tags.extend(clean_text(x) for x in (d.get("capabilities") or []) if clean_text(x))
+        notes = ["Taskmarket task; verify deliverables and eligibility before accepting."]
+        if clean_text(d.get("referenceCode")):
+            notes.append("Reference: " + clean_text(d.get("referenceCode")))
+        if description and title != truncate(description, 200):
+            notes.append(truncate(description, 700))
+        rep.items.append(Item(
+            source="taskmarket", badge="[Taskmarket]", uid=task_id,
+            title=title, url=f"https://taskmarket.dev/tasks/{task_id}",
+            reward=format_reward(d.get("reward"), currency="USDC", network="Base", usdc_raw=True),
+            tags=tags[:8], notes=notes, created_ts=parse_ts(d.get("createdAt")),
+        ))
     return rep
 
 
