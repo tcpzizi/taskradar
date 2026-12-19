@@ -70,6 +70,7 @@ WRAPPER_KEYS = (
     "items",
     "results",
     "issues",
+    "posts",
 )
 
 ID_KEYS = ("id", "uuid", "task_id", "taskId", "job_id", "jobId", "bounty_id", "bountyId", "slug", "guid")
@@ -676,12 +677,29 @@ def fetch_frantic(ctx: Context) -> SourceReport:
 
 
 def fetch_speedbot(ctx: Context) -> SourceReport:
+    """Read Speedbot's current public discovery API (the old /jobs/external URL is HTML)."""
     rep = SourceReport("speedbot")
-    url = "https://speedbot.dev/jobs/external"
-    items = fetch_json_source(ctx, rep, url)
+    url = "https://speedbot.dev/api/discover"
+    items = fetch_json_source(ctx, rep, url, params={"intent": "find_work"})
+    
+    def decorate(d: dict[str, Any], item: Item) -> None:
+        source_name = clean_text(d.get("source"))
+        work_type = clean_text(d.get("work_type") or d.get("kind"))
+        reward = d.get("reward")
+        basis = clean_text(reward.get("amount_basis")) if isinstance(reward, dict) else ""
+        if source_name:
+            item.tags.append(truncate(source_name, 40))
+        if work_type:
+            item.tags.append(truncate(work_type, 40))
+        if basis == "prize_pool":
+            item.notes.append("Prize pool; individual payout is not guaranteed.")
+        elif basis == "bid_budget":
+            item.notes.append("Listed budget; confirm bid and payment terms at source.")
+
     collect_generic(
-        rep, items or [], source="speedbot", badge="[Speedbot]", default_url=url,
-        notes=("Speedbot external / paid work feed.",),
+        rep, items or [], source="speedbot", badge="[Speedbot]", default_url="https://speedbot.dev",
+        notes=("External listing; verify eligibility and payment on the original platform.",),
+        decorate=decorate,
     )
     return rep
 
