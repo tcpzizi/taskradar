@@ -1126,7 +1126,7 @@ def fetch_taskmarket(ctx: Context) -> SourceReport:
             rep.skip("below_min_reward")
             continue
         description = clean_text(d.get("description"))
-        title = truncate(clean_text(d.get("title") or d.get("name")) or (description.split("\\n", 1)[0] if description else ""), 200)
+        title = truncate(clean_text(d.get("title") or d.get("name")) or (description.splitlines()[0] if description else ""), 200)
         if not title:
             rep.skip("no_title")
             continue
