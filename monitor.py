@@ -1287,7 +1287,10 @@ def run(cfg: Config, http: Http, state_path: Path, hasher: IdHasher) -> int:
     # Only mark an item seen after it was delivered (or explicitly dropped as malformed).
     # Previously every first-run seed was marked seen before Telegram delivery, so a
     # transient Telegram failure silently lost those alerts forever.
-    done: list[str] = list(markers)
+    # Keep intentionally suppressed first-run seed items suppressed, but do not
+    # mark the selected alerts as seen until Telegram confirms delivery.
+    selected_seed_ids = {it.digest for it in seed_send}
+    done: list[str] = list(markers) + [it.digest for it in seed_pool if it.digest not in selected_seed_ids]
     sent = 0
     consecutive_failures = 0
     for index, item in enumerate(to_send):
