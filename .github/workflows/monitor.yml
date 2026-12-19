@@ -1,0 +1,92 @@
+name: Opportunity Monitor
+
+on:
+  schedule:
+    # Every 15 minutes, offset from the :00 top-of-hour load spike.
+    - cron: '3,18,33,48 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run (no Telegram, no state commit; alert text stays hidden in this PUBLIC log)'
+        type: boolean
+        default: false
+
+# Needed only to commit state/seen_ids.json back to the repository.
+permissions:
+  contents: write
+
+# Never let two runs race on `git push`; queue instead of cancelling.
+concurrency:
+  group: monitor-radar
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Run monitor
+        env:
+          PYTHONUNBUFFERED: '1'
+          # --- Secrets (Settings -> Secrets and variables -> Actions -> Secrets) ---
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          SEEN_ID_SALT: ${{ secrets.SEEN_ID_SALT }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # --- Run mode ---
+          DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+          # Prints task text in dry-run logs. This repo's logs are PUBLIC: leave unset/false.
+          DEBUG_PRINT_TITLES: ${{ vars.DEBUG_PRINT_TITLES || 'false' }}
+          # --- Optional Variables (Settings -> Secrets and variables -> Actions -> Variables) ---
+          ENABLE_TASKMARKET: ${{ vars.ENABLE_TASKMARKET || 'false' }}
+          TASKMARKET_MIN_REWARD_USDC: ${{ vars.TASKMARKET_MIN_REWARD_USDC || '5.0' }}
+          ENABLE_AGENTBOUNTIES: ${{ vars.ENABLE_AGENTBOUNTIES || 'false' }}
+          ENABLE_SPEEDBOT_MCP: ${{ vars.ENABLE_SPEEDBOT_MCP || 'false' }}
+          NAD_SKIP_BONDED: ${{ vars.NAD_SKIP_BONDED || 'true' }}
+          NAD_SKIP_REP_GATED: ${{ vars.NAD_SKIP_REP_GATED || 'true' }}
+          # Use a Secret instead of a Variable if your proxy URL embeds an API key.
+          REDDIT_RSS_BASE_URL: ${{ secrets.REDDIT_RSS_BASE_URL || vars.REDDIT_RSS_BASE_URL || '' }}
+          # Per-source on/off switches for the default-on sources.
+          ENABLE_FRANTIC: ${{ vars.ENABLE_FRANTIC || 'true' }}
+          ENABLE_SPEEDBOT: ${{ vars.ENABLE_SPEEDBOT || 'true' }}
+          ENABLE_LOOPUMAN: ${{ vars.ENABLE_LOOPUMAN || 'true' }}
+          ENABLE_NADBOUNTY: ${{ vars.ENABLE_NADBOUNTY || 'true' }}
+          ENABLE_REDDIT: ${{ vars.ENABLE_REDDIT || 'true' }}
+          # Alert-volume controls.
+          SEED_ON_FIRST_RUN: ${{ vars.SEED_ON_FIRST_RUN || 'true' }}
+          SEED_MAX_ALERTS: ${{ vars.SEED_MAX_ALERTS || '3' }}
+          MAX_ALERTS_PER_RUN: ${{ vars.MAX_ALERTS_PER_RUN || '20' }}
+          LOOPUMAN_REQUIRE_DIGITAL: ${{ vars.LOOPUMAN_REQUIRE_DIGITAL || 'false' }}
+        run: python monitor.py
+
+      - name: Commit updated state
+        run: |
+          if git diff --quiet state/seen_ids.json; then
+            echo "state/seen_ids.json unchanged; nothing to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state/seen_ids.json
+          git commit -m "chore: update state [skip ci]"
+          for attempt in 1 2 3; do
+            if git pull --rebase origin "$GITHUB_REF_NAME" && git push origin "HEAD:$GITHUB_REF_NAME"; then
+              exit 0
+            fi
+            echo "Push attempt $attempt failed; retrying..."
+            sleep $((attempt * 3))
+          done
+          echo "::error::Could not push state/seen_ids.json after 3 attempts"
+          exit 1
