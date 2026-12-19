@@ -472,6 +472,7 @@ def format_reward(
     cur = currency
     if isinstance(value, dict):
         cur = str(value.get("currency") or value.get("token") or value.get("symbol") or cur or "") or None
+        network = str(value.get("network") or network or "") or None
     if isinstance(value, str) and re.search(r"[A-Za-z$€£]", value):
         text = truncate(clean_text(value), 60)
     else:
