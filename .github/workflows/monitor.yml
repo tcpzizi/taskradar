@@ -47,6 +47,7 @@ jobs:
           # --- Secrets (Settings -> Secrets and variables -> Actions -> Secrets) ---
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          LOOPUMAN_API_KEY: ${{ secrets.LOOPUMAN_API_KEY }}
           SEEN_ID_SALT: ${{ secrets.SEEN_ID_SALT }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # --- Run mode ---
@@ -54,7 +55,7 @@ jobs:
           # Prints task text in dry-run logs. This repo's logs are PUBLIC: leave unset/false.
           DEBUG_PRINT_TITLES: ${{ vars.DEBUG_PRINT_TITLES || 'false' }}
           # --- Optional Variables (Settings -> Secrets and variables -> Actions -> Variables) ---
-          ENABLE_TASKMARKET: ${{ vars.ENABLE_TASKMARKET || 'false' }}
+          ENABLE_TASKMARKET: ${{ vars.ENABLE_TASKMARKET || 'true' }}
           TASKMARKET_MIN_REWARD_USDC: ${{ vars.TASKMARKET_MIN_REWARD_USDC || '5.0' }}
           ENABLE_AGENTBOUNTIES: ${{ vars.ENABLE_AGENTBOUNTIES || 'false' }}
           ENABLE_SPEEDBOT_MCP: ${{ vars.ENABLE_SPEEDBOT_MCP || 'false' }}
@@ -67,7 +68,7 @@ jobs:
           ENABLE_SPEEDBOT: ${{ vars.ENABLE_SPEEDBOT || 'true' }}
           ENABLE_LOOPUMAN: ${{ vars.ENABLE_LOOPUMAN || 'true' }}
           ENABLE_NADBOUNTY: ${{ vars.ENABLE_NADBOUNTY || 'true' }}
-          ENABLE_REDDIT: ${{ vars.ENABLE_REDDIT || 'true' }}
+          ENABLE_REDDIT: ${{ vars.ENABLE_REDDIT || 'false' }}
           # Alert-volume controls.
           SEED_ON_FIRST_RUN: ${{ vars.SEED_ON_FIRST_RUN || 'true' }}
           SEED_MAX_ALERTS: ${{ vars.SEED_MAX_ALERTS || '3' }}
