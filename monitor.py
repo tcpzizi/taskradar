@@ -1511,7 +1511,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.getLogger("urllib3").setLevel(logging.WARNING)
     args = parse_args(argv)
     cfg = Config.from_env(dry_run_flag=args.dry_run)
-    for secret in (cfg.tg_bot_token, cfg.tg_chat_id, cfg.seen_id_salt, cfg.github_token, _env("REDDIT_RSS_BASE_URL")):
+    for secret in (cfg.tg_bot_token, cfg.tg_chat_id, cfg.seen_id_salt, cfg.github_token, cfg.loopuman_api_key, _env("REDDIT_RSS_BASE_URL")):
         register_secret(secret)
 
     if args.telegram_test:
