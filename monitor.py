@@ -680,8 +680,47 @@ def fetch_speedbot(ctx: Context) -> SourceReport:
     """Read Speedbot's current public discovery API (the old /jobs/external URL is HTML)."""
     rep = SourceReport("speedbot")
     url = "https://speedbot.dev/api/discover"
-    items = fetch_json_source(ctx, rep, url, params={"intent": "find_work"})
-    
+    raw_items: list[dict[str, Any]] = []
+    offset = 0
+    visited_offsets: set[int] = set()
+
+    # The endpoint returns a small page and next_offset. Bound the number of
+    # pages so a changing public feed cannot make a scheduled run unbounded.
+    for _ in range(5):
+        if offset in visited_offsets:
+            rep.note = "pagination_loop"
+            break
+        visited_offsets.add(offset)
+        resp = ctx.http.request("GET", url, params={"intent": "find_work", "offset": offset})
+        rep.status = resp.status_code
+        if resp.status_code != 200:
+            rep.note = {429: "rate_limited", 401: "forbidden", 403: "forbidden"}.get(
+                resp.status_code, "http_error"
+            )
+            if raw_items:
+                rep.note = "partial_" + rep.note
+                rep.ok = True
+            return rep
+        payload = parse_json(resp)
+        if not isinstance(payload, dict):
+            rep.note = "not_json"
+            if raw_items:
+                rep.note = "partial_not_json"
+                rep.ok = True
+            return rep
+        page_items = extract_items(payload)
+        raw_items.extend(page_items)
+        next_offset = payload.get("next_offset")
+        if not isinstance(next_offset, int) or next_offset < 0 or next_offset == offset or not page_items:
+            break
+        offset = next_offset
+    else:
+        rep.note = "page_limit_reached"
+
+    rep.ok = True
+    if not raw_items and not rep.note:
+        rep.note = "no_items"
+
     def decorate(d: dict[str, Any], item: Item) -> None:
         source_name = clean_text(d.get("source"))
         work_type = clean_text(d.get("work_type") or d.get("kind"))
@@ -697,7 +736,7 @@ def fetch_speedbot(ctx: Context) -> SourceReport:
             item.notes.append("Listed budget; confirm bid and payment terms at source.")
 
     collect_generic(
-        rep, items or [], source="speedbot", badge="[Speedbot]", default_url="https://speedbot.dev",
+        rep, raw_items, source="speedbot", badge="[Speedbot]", default_url="https://speedbot.dev",
         notes=("External listing; verify eligibility and payment on the original platform.",),
         decorate=decorate,
     )
