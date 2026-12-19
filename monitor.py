@@ -1284,7 +1284,10 @@ def run(cfg: Config, http: Http, state_path: Path, hasher: IdHasher) -> int:
         log.info("%d alert(s) deferred to the next run (MAX_ALERTS_PER_RUN=%d)", len(deferred), cfg.max_alerts_per_run)
 
     # 3. Alert.
-    done: list[str] = markers + [it.digest for it in sorted(seed_pool, key=by_time)]
+    # Only mark an item seen after it was delivered (or explicitly dropped as malformed).
+    # Previously every first-run seed was marked seen before Telegram delivery, so a
+    # transient Telegram failure silently lost those alerts forever.
+    done: list[str] = list(markers)
     sent = 0
     consecutive_failures = 0
     for index, item in enumerate(to_send):
@@ -1340,6 +1343,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--dry-run", action="store_true",
         help="local testing: print alerts to stdout (suppressed in GitHub Actions); no Telegram, no state writes",
     )
+    parser.add_argument("--telegram-test", action="store_true", help="send one explicit Telegram connectivity test; does not scan sources or touch state")
     parser.add_argument("--state-file", type=Path, default=DEFAULT_STATE_FILE, help="path to seen_ids.json")
     return parser.parse_args(argv)
 
@@ -1351,6 +1355,17 @@ def main(argv: list[str] | None = None) -> int:
     cfg = Config.from_env(dry_run_flag=args.dry_run)
     for secret in (cfg.tg_bot_token, cfg.tg_chat_id, cfg.seen_id_salt, cfg.github_token, _env("REDDIT_RSS_BASE_URL")):
         register_secret(secret)
+
+    if args.telegram_test:
+        if not (cfg.tg_bot_token and cfg.tg_chat_id):
+            log.error("TG_BOT_TOKEN and TG_CHAT_ID must be set for --telegram-test")
+            return 2
+        result = send_telegram(Context(cfg, Http(user_agent="opportunity-radar/1.0")), "✅ Opportunity Radar: Telegram delivery test successful.")
+        if result == OK:
+            log.info("Telegram test delivered successfully")
+            return 0
+        log.error("Telegram test failed (%s); check bot token, chat ID, and bot access", result)
+        return 1
 
     if not cfg.dry_run and not (cfg.tg_bot_token and cfg.tg_chat_id):
         log.error("TG_BOT_TOKEN and TG_CHAT_ID must be set (GitHub Secrets). Use --dry-run to test without them.")
