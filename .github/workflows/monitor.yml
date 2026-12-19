@@ -10,6 +10,10 @@ on:
         description: 'Dry run (no Telegram, no state commit; alert text stays hidden in this PUBLIC log)'
         type: boolean
         default: false
+      telegram_test:
+        description: 'Send one safe Telegram connectivity test (no source scan, no state changes)'
+        type: boolean
+        default: false
 
 # Needed only to commit state/seen_ids.json back to the repository.
 permissions:
@@ -69,7 +73,12 @@ jobs:
           SEED_MAX_ALERTS: ${{ vars.SEED_MAX_ALERTS || '3' }}
           MAX_ALERTS_PER_RUN: ${{ vars.MAX_ALERTS_PER_RUN || '20' }}
           LOOPUMAN_REQUIRE_DIGITAL: ${{ vars.LOOPUMAN_REQUIRE_DIGITAL || 'false' }}
-        run: python monitor.py
+        run: |
+          if [ "${{ inputs.telegram_test }}" = "true" ]; then
+            python monitor.py --telegram-test
+          else
+            python monitor.py
+          fi
 
       - name: Commit updated state
         run: |
