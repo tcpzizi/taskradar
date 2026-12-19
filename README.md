@@ -58,7 +58,7 @@ Action: Build a tested draft in %USERPROFILE%\bounty-workspace\nadbounty-c840391
 | Source | Default | Notes |
 |---|---|---|
 | Frantic | on | Open `bounty` issues in `auscaster/frantic-board`. Claim/solve reference: <https://api.gofrantic.com/mcp.json> |
-| Speedbot | on | `speedbot.dev/jobs/external`. Optional MCP discovery with `ENABLE_SPEEDBOT_MCP` (counts tools only, never alerts). |
+| Speedbot | on | Uses the public JSON discovery endpoint `/api/discover?intent=find_work` (the old `/jobs/external` URL now serves HTML). External entries are labeled with their originating marketplace and prize-pool/bid caveats. Optional MCP discovery with `ENABLE_SPEEDBOT_MCP` (counts tools only, never alerts). |
 | Loopuman | on | Physical / human-only tasks filtered out. Celo payouts, worker keeps 80%, no KYC or deposit. OpenAPI: <https://api.loopuman.com/openapi.json> |
 | NadBounty | on | Skips bonded and reputation-gated bounties by default. Claiming needs a little MON for gas. |
 | r/slavelabour, r/Jobs4Bitcoins | on | `[TASK]`/`[HIRING]` + technical keyword. Reddit often blocks runner IPs, which is handled quietly. Optional `REDDIT_RSS_BASE_URL` proxy. |
@@ -100,7 +100,7 @@ In Telegram: **@BotFather → `/newbot`**. Keep the token private. Press **Start
 If a Reddit proxy URL contains a key, store it as a **Secret** named `REDDIT_RSS_BASE_URL`; the workflow checks the secret first.
 
 ## 4. Run it
-**Actions → Opportunity Monitor → Run workflow** (optionally tick `dry_run`; the log then shows counts only). Afterwards it runs at `:03, :18, :33, :48` every hour. State is committed as `chore: update state [skip ci]` only when the hashes changed.
+**Actions → Opportunity Monitor → Run workflow**. For a safe Telegram delivery check, tick `telegram_test` (sends exactly one test message; does not scan sources or touch state). For scanner-only diagnostics, tick `dry_run` (no Telegram, no state commit; the log shows counts only). Afterwards it runs at `:03, :18, :33, :48` every hour. State is committed as `chore: update state [skip ci]` only when the hashes changed.
 
 ## Local testing
 
@@ -181,6 +181,6 @@ Optional: send `/topic` to use Telegram topics so each task gets its own session
 ## Behaviour notes
 - **Per-source seeding:** the first time a source is seen (tracked by a hashed marker), its current items are recorded silently and at most 3 newest are sent. Enabling Taskmarket later won't flood you.
 - **Isolation & retries:** every source is separate; one shared `requests.Session`; 15 s timeout; max 3 attempts with exponential backoff honoring `Retry-After`.
-- **Telegram failures:** bad token/chat → exit 1, state untouched; transient errors retry next run; malformed messages are dropped and counted.
+- **Telegram failures:** bad token/chat → exit 1, state untouched; transient errors retry next run. First-run seed alerts are only marked seen after successful delivery, so failed sends are retried; intentionally suppressed seed items remain suppressed. Malformed messages are dropped and counted. `python monitor.py --telegram-test` sends one explicit connectivity test without scanning or changing state.
 - **Reddit & datacenter IPs:** 403/429 are logged as `blocked_runner_ip` / `rate_limited` and skipped without failing the workflow.
 - **Scheduled workflows** may be paused by GitHub after ~60 days of repo inactivity; re-enable in the Actions tab if alerts stop.
