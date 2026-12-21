@@ -51,6 +51,8 @@ Reward: 25 USDC · Monad
 Action: Build a tested draft in %USERPROFILE%\bounty-workspace\nadbounty-c8403919\ and report back when ready for my final review. Do NOT auto-submit.
 ```
 
+Duplicate alerts across sources are suppressed by normalized link (host, path and query, without `utm_*`/`ref` tracking parameters or fragments). Only a salted hash of the normalized link is stored in `state/seen_ids.json`, never the link itself.
+
 `Task-ID` is the first 8 hex characters of the item's salted hash, so it's stable and filesystem-safe. Messages stay under 4,000 characters; very long fields are trimmed, and the handoff block is always kept.
 
 ## Sources
@@ -64,6 +66,12 @@ Action: Build a tested draft in %USERPROFILE%\bounty-workspace\nadbounty-c840391
 | r/slavelabour, r/Jobs4Bitcoins | off | Reddit discontinued RSS support on 13 Nov 2026. Enable only with a working RSS-compatible proxy by setting `REDDIT_RSS_BASE_URL` and `ENABLE_REDDIT=true`; `[TASK]`/`[HIRING]` + technical keyword filters remain. |
 | Taskmarket | on | Reads the live public `/api/tasks` feed, extracts the first description line as the title, links to the task detail page, and filters expired, claimed, password/stake-gated and below-minimum tasks. Minimum reward `TASKMARKET_MIN_REWARD_USDC` (default 5.0). |
 | AgentBounties.app | **off** | Its API currently returns HTTP 503 “Service Suspended”; leave disabled until the operator restores it. |
+| Jobbi | on | Aggregated gigs from Algora, IssueHunt, BountyHub, BountyBook, OpenWork and more. Human-only, closed, expired and old gigs are filtered. `JOBBI_MAX_AGE_DAYS` (default 180) sets the age limit. |
+| AgentBountyFeed (DailyDollar) | on | Public JSON feed. Taskmarket items are skipped because the dedicated Taskmarket source already covers them. |
+| Widespread | on | Public bounty feed; reads at most two pages. Mirror listings are labeled. |
+| AgentSwarm | on | Open bounties; links point to the original source and show the USD value. |
+| Opire | on | Open rewards; prices are converted from USD cents. |
+| ArcBounty | on | Open bounties on the Arc network. |
 
 ---
 
@@ -89,9 +97,11 @@ In Telegram: **@BotFather → `/newbot`**. Keep the token private. Press **Start
 | Variable | Default | Purpose |
 |---|---|---|
 | `ENABLE_AGENTBOUNTIES`, `ENABLE_SPEEDBOT_MCP` | `false` | Optional sources / extras |
+| `ENABLE_JOBBI`, `ENABLE_DAILYDOLLAR`, `ENABLE_WIDESPREAD`, `ENABLE_AGENTSWARM`, `ENABLE_OPIRE`, `ENABLE_ARCBOUNTY` | `true` | Switch the new default sources off |
 | `TASKMARKET_MIN_REWARD_USDC` | `5.0` | Min Taskmarket reward |
 | `NAD_SKIP_BONDED`, `NAD_SKIP_REP_GATED` | `true` | NadBounty filters |
 | `ENABLE_FRANTIC` / `_SPEEDBOT` / `_LOOPUMAN` / `_NADBOUNTY` / `_TASKMARKET` | `true` | Switch default sources off |\n| `ENABLE_REDDIT` | `false` | Reddit RSS was retired; enable only with a compatible proxy |
+| `JOBBI_MAX_AGE_DAYS` | `180` | Jobbi gigs published before this age are skipped |
 | `LOOPUMAN_REQUIRE_DIGITAL` | `false` | Only alert on digital/AI-keyword Loopuman tasks |
 | `SEED_ON_FIRST_RUN`, `SEED_MAX_ALERTS` | `true`, `3` | First-run (and first-time-per-source) flood control |
 | `MAX_ALERTS_PER_RUN` | `20` | Extra alerts are deferred, not lost |

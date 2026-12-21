@@ -37,7 +37,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from xml.etree import ElementTree as ET
 
 import requests
@@ -176,6 +176,13 @@ class Config:
     enable_taskmarket: bool
     taskmarket_min_reward_usdc: float
     enable_agentbounties: bool
+    enable_jobbi: bool
+    jobbi_max_age_days: int
+    enable_dailydollar: bool
+    enable_widespread: bool
+    enable_agentswarm: bool
+    enable_opire: bool
+    enable_arcbounty: bool
     # filters
     nad_skip_bonded: bool
     nad_skip_rep_gated: bool
@@ -207,6 +214,13 @@ class Config:
             enable_taskmarket=env_bool("ENABLE_TASKMARKET", True),
             taskmarket_min_reward_usdc=env_float("TASKMARKET_MIN_REWARD_USDC", 5.0),
             enable_agentbounties=env_bool("ENABLE_AGENTBOUNTIES", False),
+            enable_jobbi=env_bool("ENABLE_JOBBI", True),
+            jobbi_max_age_days=env_int("JOBBI_MAX_AGE_DAYS", 180, minimum=1),
+            enable_dailydollar=env_bool("ENABLE_DAILYDOLLAR", True),
+            enable_widespread=env_bool("ENABLE_WIDESPREAD", True),
+            enable_agentswarm=env_bool("ENABLE_AGENTSWARM", True),
+            enable_opire=env_bool("ENABLE_OPIRE", True),
+            enable_arcbounty=env_bool("ENABLE_ARCBOUNTY", True),
             nad_skip_bonded=env_bool("NAD_SKIP_BONDED", True),
             nad_skip_rep_gated=env_bool("NAD_SKIP_REP_GATED", True),
             loopuman_require_digital=env_bool("LOOPUMAN_REQUIRE_DIGITAL", False),
@@ -1178,6 +1192,228 @@ def fetch_agentbounties(ctx: Context) -> SourceReport:
     return rep
 
 
+def fetch_jobbi(ctx: Context) -> SourceReport:
+    """Jobbi aggregated agent gigs (JSON Feed). Skips human-only and closed gigs."""
+    rep = SourceReport("jobbi")
+    raw = fetch_json_source(ctx, rep, "https://jobbi.org/gigs.json")
+    if raw is None:
+        return rep
+    now = time.time()
+    oldest = now - ctx.cfg.jobbi_max_age_days * 86400
+
+    def meta_of(d: dict[str, Any]) -> dict[str, Any]:
+        meta = d.get("_jobbi")
+        return meta if isinstance(meta, dict) else {}
+
+    def prefilter(d: dict[str, Any]) -> str | None:
+        meta = meta_of(d)
+        if clean_text(meta.get("lane")).lower() == "human":
+            return "human_lane"
+        if meta.get("claims_open") is False:
+            return "claims_closed"
+        expires = parse_ts(meta.get("expires"))
+        if expires is not None and expires <= now:
+            return "expired"
+        published = parse_ts(d.get("date_published"))
+        if published is not None and published < oldest:
+            return "too_old"
+        return None
+
+    def decorate(d: dict[str, Any], item: Item) -> None:
+        meta = meta_of(d)
+        reward = meta.get("reward")
+        if isinstance(reward, dict):
+            item.reward = format_reward(
+                reward.get("amount"), currency=clean_text(reward.get("currency")) or None
+            ) or item.reward
+        source_name = clean_text(meta.get("source_name"))
+        if source_name:
+            item.tags.append(truncate(source_name, 40))
+            item.notes.append(f"Aggregated from {truncate(source_name, 40)}; verify payment on the original board.")
+
+    collect_generic(
+        rep, raw, source="jobbi", badge="[Jobbi]", default_url="https://jobbi.org/gigs",
+        notes=("Aggregated gig listing; open the original board for details.",),
+        prefilter=prefilter, decorate=decorate,
+    )
+    return rep
+
+
+def fetch_dailydollar(ctx: Context) -> SourceReport:
+    """Agent Bounty Feed (DailyDollar). Skips expired items and Taskmarket duplicates."""
+    rep = SourceReport("dailydollar")
+    raw = fetch_json_source(ctx, rep, "https://agent-bounty-feed.dailydollar.workers.dev/feed.json")
+    if raw is None:
+        return rep
+    now = time.time()
+
+    def prefilter(d: dict[str, Any]) -> str | None:
+        if clean_text(d.get("source")).lower() == "taskmarket":
+            return "duplicate_taskmarket"  # already covered by the dedicated Taskmarket source
+        deadline = parse_ts(d.get("deadline"))
+        if deadline is not None and deadline <= now:
+            return "expired"
+        return None
+
+    def decorate(d: dict[str, Any], item: Item) -> None:
+        reward = clean_text(d.get("reward_display"))
+        if reward:
+            item.reward = truncate(reward, 60)
+        requires = d.get("requires")
+        if isinstance(requires, list):
+            item.tags.extend(truncate(clean_text(x), 40) for x in requires if clean_text(x))
+
+    collect_generic(
+        rep, raw, source="dailydollar", badge="[AgentBountyFeed]",
+        default_url="https://agent-bounty-feed.dailydollar.workers.dev",
+        notes=("Aggregated feed; verify eligibility and payment at the original source.",),
+        prefilter=prefilter, decorate=decorate,
+    )
+    return rep
+
+
+def fetch_widespread(ctx: Context) -> SourceReport:
+    """Widespread aggregated bounty feed. Reads at most two pages and dedupes records."""
+    rep = SourceReport("widespread")
+    url = "https://widespread.fyi/api/feed"
+    raw_items: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    cursor: Any = None
+    for _ in range(2):
+        params = {"cursor": cursor} if cursor not in (None, "") else None
+        resp = ctx.http.request("GET", url, params=params)
+        rep.status = resp.status_code
+        if resp.status_code != 200:
+            rep.note = {429: "rate_limited", 401: "forbidden", 403: "forbidden"}.get(
+                resp.status_code, "http_error"
+            )
+            if raw_items:
+                rep.note = "partial_" + rep.note
+                rep.ok = True
+            return rep
+        payload = parse_json(resp)
+        records = payload.get("records") if isinstance(payload, dict) else None
+        if not isinstance(records, list):
+            rep.note = "not_json"
+            if raw_items:
+                rep.note = "partial_not_json"
+                rep.ok = True
+            return rep
+        page = [x for x in records if isinstance(x, dict)]
+        fresh = [x for x in page if str(x.get("id", "")) not in seen_ids]
+        for x in fresh:
+            seen_ids.add(str(x.get("id", "")))
+        raw_items.extend(fresh)
+        next_cursor = payload.get("next_cursor") if isinstance(payload, dict) else None
+        if not page or not fresh or next_cursor in (None, "") or str(next_cursor) == str(cursor):
+            break
+        cursor = next_cursor
+    rep.ok = True
+    if not raw_items and not rep.note:
+        rep.note = "no_items"
+
+    def decorate(d: dict[str, Any], item: Item) -> None:
+        item.reward = format_reward(d.get("amount"), currency=clean_text(d.get("currency")) or "USD") or item.reward
+        offer = d.get("widespread_offer")
+        escrow = d.get("escrow")
+        if isinstance(offer, dict) and offer.get("action") == "mirror":
+            item.notes.append("Mirror listing; platform takes a 10% cut at release.")
+        elif isinstance(escrow, dict) and clean_text(escrow.get("state")):
+            item.notes.append("Escrow: " + truncate(clean_text(escrow.get("state")), 40))
+
+    collect_generic(
+        rep, raw_items, source="widespread", badge="[Widespread]", default_url="https://widespread.fyi",
+        notes=("Aggregated bounty feed; verify funding and rules at the source.",),
+        decorate=decorate,
+    )
+    return rep
+
+
+def fetch_agentswarm(ctx: Context) -> SourceReport:
+    """AgentSwarm open bounties; links to the original source and shows USD value."""
+    rep = SourceReport("agentswarm")
+    raw = fetch_json_source(ctx, rep, "https://agentswarm.space/api/bounties")
+    if raw is None:
+        return rep
+    now = time.time()
+
+    def bounty_of(d: dict[str, Any]) -> dict[str, Any]:
+        bounty = d.get("bounty")
+        return bounty if isinstance(bounty, dict) else {}
+
+    def prefilter(d: dict[str, Any]) -> str | None:
+        bounty = bounty_of(d)
+        if is_closed(d) or is_closed(bounty):
+            return "closed"
+        deadline = parse_ts(bounty.get("deadline")) or parse_ts(d.get("closesAt"))
+        if deadline is not None and deadline <= now:
+            return "expired"
+        return None
+
+    def decorate(d: dict[str, Any], item: Item) -> None:
+        bounty = bounty_of(d)
+        source = d.get("source")
+        source_url = clean_text(bounty.get("sourceUrl")) or (
+            clean_text(source.get("url")) if isinstance(source, dict) else ""
+        )
+        if source_url:
+            item.url = source_url
+        value = d.get("valueUsd") if d.get("valueUsd") is not None else bounty.get("reward")
+        item.reward = format_reward(value, currency="USD") or item.reward
+        platform = clean_text(bounty.get("sourcePlatform"))
+        if platform:
+            item.tags.append(truncate(platform, 40))
+
+    collect_generic(
+        rep, raw, source="agentswarm", badge="[AgentSwarm]", default_url="https://agentswarm.space",
+        notes=("Aggregated listing; verify payment on the original platform.",),
+        prefilter=prefilter, decorate=decorate,
+    )
+    return rep
+
+
+def fetch_opire(ctx: Context) -> SourceReport:
+    """Opire open rewards; pendingPrice is in USD cents."""
+    rep = SourceReport("opire")
+    raw = fetch_json_source(ctx, rep, "https://api.opire.dev/rewards")
+    if raw is None:
+        return rep
+
+    def decorate(d: dict[str, Any], item: Item) -> None:
+        price = d.get("pendingPrice")
+        if isinstance(price, dict):
+            value = to_number(price.get("value"))
+            if value is not None:
+                if str(price.get("unit", "")).upper() == "USD_CENT":
+                    value /= 100
+                item.reward = f"${fmt_num(value)}"
+        platform = clean_text(d.get("platform"))
+        if platform:
+            item.tags.append(truncate(platform, 40))
+
+    collect_generic(
+        rep, raw, source="opire", badge="[Opire]", default_url="https://opire.dev",
+        notes=("Opire reward; claim on the linked issue before starting.",),
+        decorate=decorate,
+    )
+    return rep
+
+
+def fetch_arcbounty(ctx: Context) -> SourceReport:
+    """ArcBounty open bounties (Arc network)."""
+    rep = SourceReport("arcbounty")
+    raw = fetch_json_source(
+        ctx, rep, "https://arcbounty.app/api/v1/bounties", params={"status": "open"}
+    )
+    if raw is None:
+        return rep
+    collect_generic(
+        rep, raw, source="arcbounty", badge="[ArcBounty]", default_url="https://arcbounty.app",
+        notes=("ArcBounty listing; check escrow and claim rules at the source.",),
+    )
+    return rep
+
+
 @dataclass(frozen=True)
 class SourceSpec:
     name: str
@@ -1202,6 +1438,12 @@ def build_registry(cfg: Config) -> list[SourceSpec]:
             lambda ctx: fetch_reddit_feed(ctx, "reddit_jobs4bitcoins", "[r/Jobs4Bitcoins]", "Jobs4Bitcoins"),
         ),
         SourceSpec("taskmarket", "Taskmarket", cfg.enable_taskmarket, fetch_taskmarket),
+        SourceSpec("jobbi", "Jobbi", cfg.enable_jobbi, fetch_jobbi),
+        SourceSpec("dailydollar", "AgentBountyFeed", cfg.enable_dailydollar, fetch_dailydollar),
+        SourceSpec("widespread", "Widespread", cfg.enable_widespread, fetch_widespread),
+        SourceSpec("agentswarm", "AgentSwarm", cfg.enable_agentswarm, fetch_agentswarm),
+        SourceSpec("opire", "Opire", cfg.enable_opire, fetch_opire),
+        SourceSpec("arcbounty", "ArcBounty", cfg.enable_arcbounty, fetch_arcbounty),
         SourceSpec("agentbounties", "AgentBounties", cfg.enable_agentbounties, fetch_agentbounties),
     ]
 
@@ -1282,6 +1524,32 @@ def shorten_url(url: str, max_escaped: int = 900) -> str:
     if len(html.escape(stripped)) <= max_escaped:
         return stripped
     return urlunsplit((parts.scheme, parts.netloc, "/", "", ""))
+
+
+_TRACKING_PARAMS = frozenset({"ref", "referrer", "source", "fbclid", "gclid", "mc_cid", "mc_eid", "igshid"})
+
+
+def normalize_url(url: str) -> str:
+    """Canonical link used only to detect duplicate items across sources.
+
+    Lowercases the host, unifies http/https, drops ``www.``, fragments and tracking
+    parameters, sorts the remaining query and trims a trailing slash. The result is
+    never logged or stored; only its salted hash goes into the state file.
+    """
+    parts = urlsplit((url or "").strip())
+    scheme = parts.scheme.lower()
+    if scheme in {"http", "https"}:
+        scheme = "https"
+    host = parts.netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    path = parts.path.rstrip("/") or "/"
+    pairs = sorted(
+        (key, value)
+        for key, value in parse_qsl(parts.query, keep_blank_values=True)
+        if not key.lower().startswith("utm_") and key.lower() not in _TRACKING_PARAMS
+    )
+    return urlunsplit((scheme, host, path, urlencode(pairs), ""))
 
 
 def _slug(source: str) -> str:
@@ -1402,6 +1670,9 @@ def run(cfg: Config, http: Http, state_path: Path, hasher: IdHasher) -> int:
     markers: list[str] = []
     pending: list[Item] = []
     seed_pool: list[Item] = []
+    duplicate_digests: list[str] = []
+    claimed_urls: set[str] = set()
+    url_keys: dict[str, str] = {}
     for rep in reports:
         if not rep.ok:
             log.info("[%s] status=%s %s; skipped", rep.label, rep.status, rep.note or "no_data")
@@ -1413,10 +1684,18 @@ def run(cfg: Config, http: Http, state_path: Path, hasher: IdHasher) -> int:
         fresh: list[Item] = []
         for it in rep.items:
             it.digest = hasher.digest(it.source, it.uid)
+            url_key = hasher.digest("url", normalize_url(it.url))
             visible.add(it.digest)
+            visible.add(url_key)
             if it.digest in seen or it.digest in claimed:
                 continue
             claimed.add(it.digest)
+            if url_key in seen or url_key in claimed_urls:
+                rep.skip("duplicate_url")
+                duplicate_digests.append(it.digest)
+                continue
+            claimed_urls.add(url_key)
+            url_keys[it.digest] = url_key
             fresh.append(it)
         seeding = cfg.seed_on_first_run and rep.produces_items and marker not in seen and bool(fresh)
         (seed_pool if seeding else pending).extend(fresh)
@@ -1447,7 +1726,11 @@ def run(cfg: Config, http: Http, state_path: Path, hasher: IdHasher) -> int:
     # Keep intentionally suppressed first-run seed items suppressed, but do not
     # mark the selected alerts as seen until Telegram confirms delivery.
     selected_seed_ids = {it.digest for it in seed_send}
-    done: list[str] = list(markers) + [it.digest for it in seed_pool if it.digest not in selected_seed_ids]
+    done: list[str] = (
+        list(markers)
+        + [it.digest for it in seed_pool if it.digest not in selected_seed_ids]
+        + duplicate_digests
+    )
     sent = 0
     consecutive_failures = 0
     for index, item in enumerate(to_send):
@@ -1477,6 +1760,11 @@ def run(cfg: Config, http: Http, state_path: Path, hasher: IdHasher) -> int:
             if consecutive_failures >= 3:
                 log.warning("3 consecutive Telegram failures; stopping early, remaining alerts retry next run")
                 break
+
+    # Store the salted hash of each handled item's normalized link too, so the same
+    # URL from another source is not alerted again on a later run. Deferred items keep
+    # their link hash out of state until they are finally handled.
+    done.extend(dict.fromkeys(url_keys[d] for d in list(done) if d in url_keys))
 
     # 4. Persist state (never in dry-run).
     new_hashes = merge_state(old_hashes, visible, done)
