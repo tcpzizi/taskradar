@@ -149,6 +149,8 @@ def test_merge_state_moves_visible_hashes_to_end_and_caps_size():
     assert new_hashes[0] == merged[-1]
     # stable order when nothing is visible or new
     assert merge_state([old[1], old[2]], set(), []) == [old[1], old[2]]
+    # explicit cap keeps a separate limit for link hashes
+    assert len(merge_state(old, set(), [], cap=10)) == 10
 
 
 # --------------------------------------------------------------------------- #
@@ -643,7 +645,9 @@ def test_run_alerts_once_for_same_url_across_sources(monkeypatch, tmp_path: Path
     stored = set(monitor.load_state(state_path)[0])
     assert hasher.digest("alpha", "1") in stored
     assert hasher.digest("beta", "2") in stored  # suppressed duplicate is remembered
-    assert hasher.digest("url", normalize_url("https://example.com/task/1")) in stored
+    url_hash = hasher.digest("url", normalize_url("https://example.com/task/1"))
+    assert url_hash not in stored  # link hashes live in their own file
+    assert url_hash in set(monitor.load_state(monitor.url_state_path(state_path))[0])
 
 
 def test_run_skips_url_seen_in_previous_run(monkeypatch, tmp_path: Path):
@@ -653,10 +657,32 @@ def test_run_skips_url_seen_in_previous_run(monkeypatch, tmp_path: Path):
     state_path = tmp_path / "seen_ids.json"
     hasher = IdHasher("salt")
     url_hash = hasher.digest("url", normalize_url("https://example.com/task/9"))
-    state_path.write_text('["' + url_hash + '"]', encoding="utf-8")
+    urls_path = monitor.url_state_path(state_path)
+    urls_path.write_text('["' + url_hash + '"]', encoding="utf-8")
     http = FakeHttp()
 
     assert run(cfg, http, state_path, hasher) == 0
     assert http.calls == []
     stored = set(monitor.load_state(state_path)[0])
     assert hasher.digest("beta", "9") in stored
+    assert url_hash in set(monitor.load_state(urls_path)[0])
+
+
+def test_link_hashes_do_not_reduce_item_history_cap(monkeypatch, tmp_path: Path):
+    items = [_seed_item(i) for i in range(1, 4)]
+    monkeypatch.setattr(monitor, "build_registry", lambda cfg: _fake_registry(items))
+    monkeypatch.setattr(monitor, "MAX_SEEN_IDS", 2)
+    monkeypatch.setattr(monitor, "MAX_SEEN_URLS", 2)
+    cfg = make_config(dry_run=False, tg_bot_token="token", tg_chat_id="chat", seed_on_first_run=False, max_alerts_per_run=10)
+    state_path = tmp_path / "seen_ids.json"
+    hasher = IdHasher("salt")
+    http = FakeHttp([FakeResponse(200, {"ok": True}) for _ in range(3)])
+    monkeypatch.setattr(monitor.time, "sleep", lambda _: None)
+
+    assert run(cfg, http, state_path, hasher) == 0
+    item_hashes = monitor.load_state(state_path)[0]
+    url_hashes = monitor.load_state(monitor.url_state_path(state_path))[0]
+    assert len(item_hashes) == 2
+    assert len(url_hashes) == 2
+    assert all(h == hasher.digest("demo", str(i)) for h, i in zip(item_hashes, [2, 3]))
+    assert all(h == hasher.digest("url", normalize_url(f"https://example.com/{i}")) for h, i in zip(url_hashes, [2, 3]))

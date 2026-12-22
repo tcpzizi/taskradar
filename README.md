@@ -13,7 +13,8 @@ This repo does scanning and alert handoff only. There is no queue file, no build
 .
 ├── .github/workflows/monitor.yml
 ├── hermes/skills/bounty-builder/SKILL.md   # copy to your Windows PC (see Part B)
-├── state/seen_ids.json                     # salted hashes only
+├── state/seen_ids.json                     # salted item hashes only
+├── state/seen_urls.json                    # salted link hashes only
 ├── monitor.py
 ├── requirements.txt
 └── README.md
@@ -23,7 +24,7 @@ This repo does scanning and alert handoff only. There is no queue file, no build
 
 | Where | What is stored / shown |
 |---|---|
-| Repo files | Only `state/seen_ids.json`: up to 2,000 **truncated salted SHA-256 hashes** of `SEEN_ID_SALT:source:raw_id`. No titles, URLs, rewards, feeds, or plaintext IDs. |
+| Repo files | Only `state/seen_ids.json` (up to 2,000 **truncated salted SHA-256 hashes** of `SEEN_ID_SALT:source:raw_id`) and `state/seen_urls.json` (up to 2,000 salted hashes of normalized links). Each file has its own cap, so link hashes never reduce item history. No titles, URLs, rewards, feeds, or plaintext IDs. |
 | Actions artifacts | None are created. |
 | Actions logs | Numeric/status diagnostics only, e.g. `[Frantic] status=200 fetched=3 skipped=1 new=1` or `[Reddit/slavelabour] status=403 blocked_runner_ip; skipped`. Never titles, URLs, keywords, bodies, Telegram payloads, or Telegram error text. Exceptions are logged by type only. |
 | `--dry-run` | For **local** testing. In GitHub Actions the alert text is suppressed unless you explicitly set `DEBUG_PRINT_TITLES=true`. |
@@ -51,7 +52,7 @@ Reward: 25 USDC · Monad
 Action: Build a tested draft in %USERPROFILE%\bounty-workspace\nadbounty-c8403919\ and report back when ready for my final review. Do NOT auto-submit.
 ```
 
-Duplicate alerts across sources are suppressed by normalized link (host, path and query, without `utm_*`/`ref` tracking parameters or fragments). Only a salted hash of the normalized link is stored in `state/seen_ids.json`, never the link itself.
+Duplicate alerts across sources are suppressed by normalized link (host, path and query, without `utm_*`/`ref` tracking parameters or fragments). Only a salted hash of the normalized link is stored in `state/seen_urls.json`, never the link itself.
 
 `Task-ID` is the first 8 hex characters of the item's salted hash, so it's stable and filesystem-safe. Messages stay under 4,000 characters; very long fields are trimmed, and the handoff block is always kept.
 
@@ -140,7 +141,8 @@ $salt | gh secret set SEEN_ID_SALT
 
 # Clear any old plaintext state, then push
 '[]' | Set-Content -Path .\state\seen_ids.json
-git add state/seen_ids.json; git commit -m "chore: reset state"; git push
+if (Test-Path .\state\seen_urls.json) { '[]' | Set-Content -Path .\state\seen_urls.json }
+git add state/seen_ids.json state/seen_urls.json; git commit -m "chore: reset state"; git push
 ```
 
 The bot also discards any non-hash entries it finds. Git history keeps older versions of the file; if you pushed plaintext IDs before and that matters, recreate the repo or rewrite its history.

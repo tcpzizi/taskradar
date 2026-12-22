@@ -3,11 +3,12 @@
 
 Designed for GitHub Actions (no VPS): every invocation checks all enabled
 sources once, sends Telegram alerts for items it has not seen before, updates
-``state/seen_ids.json`` and exits. There is no polling loop.
+``state/seen_ids.json`` and ``state/seen_urls.json``, then exits. There is no polling loop.
 
 Privacy model (the repository AND its Actions logs are public):
-  * state/seen_ids.json holds ONLY truncated salted SHA-256 hashes; the salt
-    (SEEN_ID_SALT) lives in GitHub Secrets, so IDs cannot be recovered or guessed.
+  * state/seen_ids.json and state/seen_urls.json hold ONLY truncated salted SHA-256
+    hashes; the salt (SEEN_ID_SALT) lives in GitHub Secrets, so IDs and links cannot
+    be recovered or guessed.
   * No task data (titles, URLs, rewards, keywords, bodies, Telegram payloads) is
     ever logged or written to disk. Logs contain numeric / status diagnostics only.
   * All credentials come from environment variables (GitHub Secrets in CI).
@@ -50,6 +51,7 @@ REPO_ROOT = Path(__file__).resolve().parent
 DEFAULT_STATE_FILE = REPO_ROOT / "state" / "seen_ids.json"
 
 MAX_SEEN_IDS = 2000
+MAX_SEEN_URLS = 2000  # separate cap for link hashes, so they never evict item history
 STATE_HASH_LEN = 32  # hex chars kept per stored hash (128 bits of a salted SHA-256)
 SHORT_REF_LEN = 8  # hex chars used as the human-facing Task-ID in alerts
 SOURCE_MARKER = "::source-seen::"  # hashed per source to remember "this source was seeded"
@@ -1479,8 +1481,10 @@ def load_state(path: Path) -> tuple[list[str], int]:
     return list(dict.fromkeys(valid)), len(data) - len(valid)
 
 
-def merge_state(old: list[str], visible: set[str], new_hashes: list[str]) -> list[str]:
-    """Return the updated hash list (oldest first, capped at MAX_SEEN_IDS).
+def merge_state(
+    old: list[str], visible: set[str], new_hashes: list[str], cap: int = MAX_SEEN_IDS
+) -> list[str]:
+    """Return the updated hash list (oldest first, capped at ``cap``).
 
     Hashes still present in a live feed are moved toward the end so a long-lived open
     item is never evicted (and re-alerted) while it is still listed. The ordering is
@@ -1489,7 +1493,12 @@ def merge_state(old: list[str], visible: set[str], new_hashes: list[str]) -> lis
     old_set = set(old)
     merged = [h for h in old if h not in visible] + [h for h in old if h in visible]
     merged += [h for h in dict.fromkeys(new_hashes) if h not in old_set]
-    return merged[-MAX_SEEN_IDS:]
+    return merged[-cap:]
+
+
+def url_state_path(state_path: Path) -> Path:
+    """Link hashes live beside the item state file, with their own history cap."""
+    return state_path.with_name("seen_urls.json")
 
 
 def save_state(path: Path, hashes: list[str]) -> None:
@@ -1640,9 +1649,17 @@ def run(cfg: Config, http: Http, state_path: Path, hasher: IdHasher) -> int:
     ctx = Context(cfg, http)
     old_hashes, legacy = load_state(state_path)
     seen = set(old_hashes)
-    log.info("Loaded %d state hashes%s", len(old_hashes), " [DRY RUN]" if cfg.dry_run else "")
+    urls_path = url_state_path(state_path)
+    old_url_hashes, legacy_urls = load_state(urls_path)
+    seen_urls = set(old_url_hashes)
+    log.info(
+        "Loaded %d state hashes and %d link hashes%s",
+        len(old_hashes), len(old_url_hashes), " [DRY RUN]" if cfg.dry_run else "",
+    )
     if legacy:
         log.warning("Discarded %d legacy/non-hash state entries (plaintext IDs are never kept)", legacy)
+    if legacy_urls:
+        log.warning("Discarded %d legacy/non-hash link entries in seen_urls.json", legacy_urls)
 
     # Whether alert text may be printed: only in dry-run, and never to a public Actions log
     # unless explicitly requested.
@@ -1665,7 +1682,8 @@ def run(cfg: Config, http: Http, state_path: Path, hasher: IdHasher) -> int:
         reports.append(rep)
 
     # 2. Hash IDs, diff against state, split into real alerts vs. first-run seeds.
-    visible: set[str] = set()  # hashes currently listed in live feeds (kept fresh in state)
+    visible: set[str] = set()  # item hashes currently listed in live feeds (kept fresh in state)
+    visible_urls: set[str] = set()  # link hashes currently listed (kept fresh in seen_urls.json)
     claimed: set[str] = set()
     markers: list[str] = []
     pending: list[Item] = []
@@ -1686,11 +1704,11 @@ def run(cfg: Config, http: Http, state_path: Path, hasher: IdHasher) -> int:
             it.digest = hasher.digest(it.source, it.uid)
             url_key = hasher.digest("url", normalize_url(it.url))
             visible.add(it.digest)
-            visible.add(url_key)
+            visible_urls.add(url_key)
             if it.digest in seen or it.digest in claimed:
                 continue
             claimed.add(it.digest)
-            if url_key in seen or url_key in claimed_urls:
+            if url_key in seen_urls or url_key in claimed_urls:
                 rep.skip("duplicate_url")
                 duplicate_digests.append(it.digest)
                 continue
@@ -1763,11 +1781,13 @@ def run(cfg: Config, http: Http, state_path: Path, hasher: IdHasher) -> int:
 
     # Store the salted hash of each handled item's normalized link too, so the same
     # URL from another source is not alerted again on a later run. Deferred items keep
-    # their link hash out of state until they are finally handled.
-    done.extend(dict.fromkeys(url_keys[d] for d in list(done) if d in url_keys))
+    # their link hash out of state until they are finally handled. Link hashes go to
+    # their own file so they never use up the item history cap.
+    done_urls = list(dict.fromkeys(url_keys[d] for d in done if d in url_keys))
 
     # 4. Persist state (never in dry-run).
-    new_hashes = merge_state(old_hashes, visible, done)
+    new_hashes = merge_state(old_hashes, visible, done, cap=MAX_SEEN_IDS)
+    new_url_hashes = merge_state(old_url_hashes, visible_urls, done_urls, cap=MAX_SEEN_URLS)
     if cfg.dry_run:
         if sent and not show_text:
             log.info(
@@ -1776,9 +1796,15 @@ def run(cfg: Config, http: Http, state_path: Path, hasher: IdHasher) -> int:
             )
         else:
             log.info("Dry run: %d alert(s) shown; state file left untouched", sent)
-    elif legacy or new_hashes != old_hashes:
-        save_state(state_path, new_hashes)
-        log.info("State updated: %d -> %d hashes", len(old_hashes), len(new_hashes))
+    elif legacy or legacy_urls or new_hashes != old_hashes or new_url_hashes != old_url_hashes:
+        if legacy or new_hashes != old_hashes:
+            save_state(state_path, new_hashes)
+        if legacy_urls or new_url_hashes != old_url_hashes:
+            save_state(urls_path, new_url_hashes)
+        log.info(
+            "State updated: %d -> %d item hashes, %d -> %d link hashes",
+            len(old_hashes), len(new_hashes), len(old_url_hashes), len(new_url_hashes),
+        )
     else:
         log.info("State unchanged")
     log.info("Done. alerts_sent=%d sources_ok=%d/%d", sent, sum(r.ok for r in reports), len(reports))

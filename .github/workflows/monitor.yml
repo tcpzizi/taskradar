@@ -20,7 +20,7 @@ on:
         type: boolean
         default: false
 
-# Needed only to commit state/seen_ids.json back to the repository.
+# Needed only to commit state/seen_ids.json and state/seen_urls.json back to the repository.
 permissions:
   contents: write
 
@@ -77,6 +77,13 @@ jobs:
           ENABLE_LOOPUMAN: ${{ vars.ENABLE_LOOPUMAN || 'true' }}
           ENABLE_NADBOUNTY: ${{ vars.ENABLE_NADBOUNTY || 'true' }}
           ENABLE_REDDIT: ${{ vars.ENABLE_REDDIT || 'false' }}
+          ENABLE_JOBBI: ${{ vars.ENABLE_JOBBI || 'true' }}
+          ENABLE_DAILYDOLLAR: ${{ vars.ENABLE_DAILYDOLLAR || 'true' }}
+          ENABLE_WIDESPREAD: ${{ vars.ENABLE_WIDESPREAD || 'true' }}
+          ENABLE_AGENTSWARM: ${{ vars.ENABLE_AGENTSWARM || 'true' }}
+          ENABLE_OPIRE: ${{ vars.ENABLE_OPIRE || 'true' }}
+          ENABLE_ARCBOUNTY: ${{ vars.ENABLE_ARCBOUNTY || 'true' }}
+          JOBBI_MAX_AGE_DAYS: ${{ vars.JOBBI_MAX_AGE_DAYS || '180' }}
           # Alert-volume controls.
           SEED_ON_FIRST_RUN: ${{ vars.SEED_ON_FIRST_RUN || 'true' }}
           SEED_MAX_ALERTS: ${{ vars.SEED_MAX_ALERTS || '3' }}
@@ -91,13 +98,14 @@ jobs:
 
       - name: Commit updated state
         run: |
-          if git diff --quiet state/seen_ids.json; then
-            echo "state/seen_ids.json unchanged; nothing to commit."
+          git add state/seen_ids.json
+          if [ -f state/seen_urls.json ]; then git add state/seen_urls.json; fi
+          if git diff --cached --quiet; then
+            echo "state files unchanged; nothing to commit."
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add state/seen_ids.json
           git commit -m "chore: update state [skip ci]"
           for attempt in 1 2 3; do
             if git pull --rebase origin "$GITHUB_REF_NAME" && git push origin "HEAD:$GITHUB_REF_NAME"; then
@@ -106,5 +114,5 @@ jobs:
             echo "Push attempt $attempt failed; retrying..."
             sleep $((attempt * 3))
           done
-          echo "::error::Could not push state/seen_ids.json after 3 attempts"
+          echo "::error::Could not push state files after 3 attempts"
           exit 1
