@@ -24,6 +24,7 @@ import hashlib
 import html
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -52,6 +53,10 @@ DEFAULT_STATE_FILE = REPO_ROOT / "state" / "seen_ids.json"
 
 MAX_SEEN_IDS = 2000
 MAX_SEEN_URLS = 2000  # separate cap for link hashes, so they never evict item history
+# Aggregator sources collect bounties from other sites; direct sources own the listing.
+AGGREGATOR_SOURCES = frozenset({"jobbi", "dailydollar", "widespread"})
+PRIORITY_FRESH_DAYS = 7.0
+PRIORITY_REWARD_FULL = 100.0  # reward at or above this gives the full reward score
 STATE_HASH_LEN = 32  # hex chars kept per stored hash (128 bits of a salted SHA-256)
 SHORT_REF_LEN = 8  # hex chars used as the human-facing Task-ID in alerts
 SOURCE_MARKER = "::source-seen::"  # hashed per source to remember "this source was seeded"
@@ -1440,13 +1445,13 @@ def build_registry(cfg: Config) -> list[SourceSpec]:
             lambda ctx: fetch_reddit_feed(ctx, "reddit_jobs4bitcoins", "[r/Jobs4Bitcoins]", "Jobs4Bitcoins"),
         ),
         SourceSpec("taskmarket", "Taskmarket", cfg.enable_taskmarket, fetch_taskmarket),
-        SourceSpec("jobbi", "Jobbi", cfg.enable_jobbi, fetch_jobbi),
-        SourceSpec("dailydollar", "AgentBountyFeed", cfg.enable_dailydollar, fetch_dailydollar),
-        SourceSpec("widespread", "Widespread", cfg.enable_widespread, fetch_widespread),
         SourceSpec("agentswarm", "AgentSwarm", cfg.enable_agentswarm, fetch_agentswarm),
         SourceSpec("opire", "Opire", cfg.enable_opire, fetch_opire),
         SourceSpec("arcbounty", "ArcBounty", cfg.enable_arcbounty, fetch_arcbounty),
         SourceSpec("agentbounties", "AgentBounties", cfg.enable_agentbounties, fetch_agentbounties),
+        SourceSpec("jobbi", "Jobbi", cfg.enable_jobbi, fetch_jobbi),
+        SourceSpec("dailydollar", "AgentBountyFeed", cfg.enable_dailydollar, fetch_dailydollar),
+        SourceSpec("widespread", "Widespread", cfg.enable_widespread, fetch_widespread),
     ]
 
 
@@ -1645,6 +1650,43 @@ def send_telegram(ctx: Context, text: str) -> str:
 # --------------------------------------------------------------------------- #
 
 
+_REWARD_NUM_RE = re.compile(r"(\d[\d,]*(?:\.\d+)?)")
+_REWARD_CURRENCY_RE = re.compile(r"(?:usdc|usdt|usd|dai|\$|eur|€|gbp|£)", re.IGNORECASE)
+
+
+def reward_value(reward: str | None) -> float:
+    """Rough USD value parsed from a formatted reward string; 0 when unknown."""
+    if not reward:
+        return 0.0
+    match = _REWARD_NUM_RE.search(reward)
+    if not match:
+        return 0.0
+    amount = float(match.group(1).replace(",", ""))
+    if re.search(r"€|eur|£|gbp", reward, re.IGNORECASE):
+        amount *= 1.1
+    elif not _REWARD_CURRENCY_RE.search(reward):
+        amount *= 0.5  # token amount with an unknown unit: count it with a discount
+    return amount
+
+
+def priority_score(item: Item, now: float | None = None) -> float:
+    """Simple 0..4 score: reward (max 2), freshness (max 1), direct source (max 1)."""
+    now = time.time() if now is None else now
+    reward = reward_value(item.reward)
+    reward_part = min(1.0, math.log10(1.0 + reward) / math.log10(1.0 + PRIORITY_REWARD_FULL)) * 2.0
+    if item.created_ts:
+        age_days = max(0.0, now - item.created_ts) / 86400.0
+        fresh_part = max(0.0, 1.0 - age_days / PRIORITY_FRESH_DAYS)
+    else:
+        fresh_part = 0.25  # unknown age: small neutral value
+    direct_part = 0.0 if item.source in AGGREGATOR_SOURCES else 1.0
+    return round(reward_part + fresh_part + direct_part, 6)
+
+
+def _priority_key(item: Item, now: float) -> tuple[float, float]:
+    return (priority_score(item, now), item.created_ts or 0.0)
+
+
 def run(cfg: Config, http: Http, state_path: Path, hasher: IdHasher) -> int:
     ctx = Context(cfg, http)
     old_hashes, legacy = load_state(state_path)
@@ -1727,11 +1769,12 @@ def run(cfg: Config, http: Http, state_path: Path, hasher: IdHasher) -> int:
         )
 
     by_time = lambda it: it.created_ts or 0.0  # noqa: E731
+    now = time.time()
     seed_pool.sort(key=by_time, reverse=True)
     seed_send = seed_pool[: cfg.seed_max_alerts]
-    pending.sort(key=by_time)
+    pending.sort(key=lambda it: _priority_key(it, now), reverse=True)
     deferred = pending[cfg.max_alerts_per_run :]
-    to_send = sorted(pending[: cfg.max_alerts_per_run] + seed_send, key=by_time)
+    to_send = sorted(pending[: cfg.max_alerts_per_run] + seed_send, key=lambda it: _priority_key(it, now), reverse=True)
     if seed_pool:
         log.info("First-run seeding: %d item(s) recorded silently, %d to alert", len(seed_pool), len(seed_send))
     if deferred:

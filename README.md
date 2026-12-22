@@ -105,7 +105,7 @@ In Telegram: **@BotFather → `/newbot`**. Keep the token private. Press **Start
 | `JOBBI_MAX_AGE_DAYS` | `180` | Jobbi gigs published before this age are skipped |
 | `LOOPUMAN_REQUIRE_DIGITAL` | `false` | Only alert on digital/AI-keyword Loopuman tasks |
 | `SEED_ON_FIRST_RUN`, `SEED_MAX_ALERTS` | `true`, `3` | First-run (and first-time-per-source) flood control |
-| `MAX_ALERTS_PER_RUN` | `20` | Extra alerts are deferred, not lost |
+| `MAX_ALERTS_PER_RUN` | `20` | Extra alerts are deferred, not lost. Pending items are chosen by a simple score: reward (up to 2), freshness over 7 days (up to 1), direct source vs aggregator (+1). |
 | `DEBUG_PRINT_TITLES` | `false` | **Leave false.** Allows dry-run text in public logs. |
 
 If a Reddit proxy URL contains a key, store it as a **Secret** named `REDDIT_RSS_BASE_URL`; the workflow checks the secret first.

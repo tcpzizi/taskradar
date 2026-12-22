@@ -33,6 +33,8 @@ from monitor import (
     fetch_opire,
     fetch_arcbounty,
     normalize_url,
+    priority_score,
+    reward_value,
 )
 
 
@@ -436,10 +438,10 @@ def test_max_alerts_per_run_defers_extra_items(monkeypatch, tmp_path: Path):
     assert run(cfg, http, state_path, hasher) == 0
     stored = set(monitor.load_state(state_path)[0])
     sent_digests = {
-        hasher.digest("demo", str(i)) for i in range(1, 3)
-    }  # oldest two sent first
+        hasher.digest("demo", str(i)) for i in range(3, 5)
+    }  # equal score: newest two win the tie
     assert sent_digests.issubset(stored)
-    deferred = {hasher.digest("demo", str(i)) for i in range(3, 5)}
+    deferred = {hasher.digest("demo", str(i)) for i in range(1, 3)}
     assert deferred.isdisjoint(stored)
 
 
@@ -684,5 +686,69 @@ def test_link_hashes_do_not_reduce_item_history_cap(monkeypatch, tmp_path: Path)
     url_hashes = monitor.load_state(monitor.url_state_path(state_path))[0]
     assert len(item_hashes) == 2
     assert len(url_hashes) == 2
-    assert all(h == hasher.digest("demo", str(i)) for h, i in zip(item_hashes, [2, 3]))
-    assert all(h == hasher.digest("url", normalize_url(f"https://example.com/{i}")) for h, i in zip(url_hashes, [2, 3]))
+    assert set(item_hashes) == {hasher.digest("demo", str(i)) for i in (1, 2)}
+    assert set(url_hashes) == {
+        hasher.digest("url", normalize_url(f"https://example.com/{i}")) for i in (1, 2)
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Alert priority (reward, freshness, direct source)
+# --------------------------------------------------------------------------- #
+
+
+def test_reward_value_parses_formatted_rewards():
+    assert reward_value("$50") == 50.0
+    assert reward_value("10 USDC · Base") == 10.0
+    assert reward_value("1,250 USD") == 1250.0
+    assert reward_value("€20") == pytest.approx(22.0)
+    assert reward_value("500 MYSTERY") == 250.0
+    assert reward_value(None) == 0.0
+    assert reward_value("") == 0.0
+
+
+def test_priority_score_rewards_reward_freshness_and_direct_source():
+    now = 1_800_000_000.0
+    base = dict(source="opire", badge="[Opire]", uid="1", title="T", url="https://example.com/1")
+    high = Item(reward="$200", created_ts=now, **base)
+    low = Item(reward="$1", created_ts=now - 10 * 86400, **base)
+    old_direct = Item(reward="$200", created_ts=now - 8 * 86400, **base)
+    fresh_direct = Item(reward="$200", created_ts=now, **base)
+    fresh_aggregator = Item(reward="$200", created_ts=now, **{**base, "source": "jobbi", "badge": "[Jobbi]"})
+    assert priority_score(high, now) > priority_score(low, now)
+    assert priority_score(fresh_direct, now) > priority_score(old_direct, now)
+    assert priority_score(fresh_direct, now) > priority_score(fresh_aggregator, now)
+    assert 0 <= priority_score(low, now) <= 4
+    assert priority_score(Item(**base), now) == pytest.approx(1.25)  # no reward/date, direct
+
+
+def test_max_alerts_per_run_picks_highest_priority_item(monkeypatch, tmp_path: Path, capsys):
+    now = monitor.time.time()
+    aggregator_item = Item(
+        source="jobbi", badge="[Jobbi]", uid="agg", title="Old low aggregator",
+        url="https://example.com/agg", reward="$2", created_ts=now - 5 * 86400,
+    )
+    direct_item = Item(
+        source="opire", badge="[Opire]", uid="direct", title="New high direct",
+        url="https://example.com/direct", reward="$300", created_ts=now - 60,
+    )
+    items = [aggregator_item, direct_item]
+    monkeypatch.setattr(monitor, "build_registry", lambda cfg: _fake_registry(items))
+    cfg = make_config(dry_run=True, seed_on_first_run=False, max_alerts_per_run=1)
+    state_path = tmp_path / "seen_ids.json"
+    hasher = IdHasher("salt")
+
+    assert run(cfg, FakeHttp(), state_path, hasher) == 0
+    out = capsys.readouterr().out
+    assert out.count("--- ALERT ") == 1
+    assert "New high direct" in out
+    assert "Old low aggregator" not in out
+
+
+def test_direct_source_wins_dedupe_over_aggregator():
+    cfg = make_config(
+        enable_jobbi=True, enable_opire=True, enable_agentswarm=False,
+        enable_arcbounty=False, enable_widespread=False, enable_dailydollar=False,
+    )
+    names = [spec.name for spec in build_registry(cfg) if spec.name in {"jobbi", "opire"}]
+    assert names == ["opire", "jobbi"]
