@@ -1475,6 +1475,7 @@ def run(cfg: Config, http: Http, state_path: Path, hasher: IdHasher) -> int:
     # 2. Hash IDs, diff against state, split into real alerts vs. first-run seeds.
     visible: set[str] = set()  # hashes currently listed in live feeds (kept fresh in state)
     claimed: set[str] = set()
+    migrated: list[str] = []
     markers: list[str] = []
     pending: list[Item] = []
     seed_pool: list[Item] = []
@@ -1497,7 +1498,7 @@ def run(cfg: Config, http: Http, state_path: Path, hasher: IdHasher) -> int:
             if already_seen:
                 # Migrate old source-specific hashes to the new cross-source key
                 # without sending the task again.
-                done.append(it.digest)
+                migrated.append(it.digest)
                 claimed.add(canonical_key)
                 continue
             if canonical_key in claimed:
@@ -1533,7 +1534,7 @@ def run(cfg: Config, http: Http, state_path: Path, hasher: IdHasher) -> int:
     # Keep intentionally suppressed first-run seed items suppressed, but do not
     # mark the selected alerts as seen until Telegram confirms delivery.
     selected_seed_ids = {it.digest for it in seed_send}
-    done: list[str] = list(markers) + [it.digest for it in seed_pool if it.digest not in selected_seed_ids]
+    done: list[str] = list(markers) + migrated + [it.digest for it in seed_pool if it.digest not in selected_seed_ids]
     sent = 0
     consecutive_failures = 0
     for index, item in enumerate(to_send):
