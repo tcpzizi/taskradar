@@ -62,7 +62,7 @@ Action: Build a tested draft in %USERPROFILE%\bounty-workspace\nadbounty-c840391
 | Loopuman | on (requires key) | Requires `LOOPUMAN_API_KEY` from the official instant agent registration. Uses `x-api-key` on the work browse endpoint; physical / human-only tasks are filtered. OpenAPI: <https://api.loopuman.com/openapi.json> |
 | NadBounty | on | Skips bonded and reputation-gated bounties by default. Claiming needs a little MON for gas. |
 | r/slavelabour, r/Jobs4Bitcoins | off | Reddit discontinued RSS support on 13 Nov 2026. Enable only with a working RSS-compatible proxy by setting `REDDIT_RSS_BASE_URL` and `ENABLE_REDDIT=true`; `[TASK]`/`[HIRING]` + technical keyword filters remain. |
-| Taskmarket | on | Reads the live public `/api/tasks` feed, extracts the first description line as the title, links to the task detail page, and filters expired, claimed, password/stake-gated and below-minimum tasks. Minimum reward `TASKMARKET_MIN_REWARD_USDC` (default 5.0). |
+| Taskmarket | on | Reads the live public `/api/tasks` feed. Reward parsing uses chain-aware token/network metadata and raw six-decimal units; campaign cards show `unitPrice` (per-entry payout), not total escrow. The minimum floor applies only to known USD-pegged tokens. |
 | AgentBounties.app | **off** | Its API currently returns HTTP 503 “Service Suspended”; leave disabled until the operator restores it. |
 
 ---
@@ -179,6 +179,8 @@ Optional: send `/topic` to use Telegram topics so each task gets its own session
 ---
 
 ## Behaviour notes
+- **Cross-source deduplication:** items are keyed by canonical original URL / marketplace ID, not discovery source. Speedbot's `taskmarket:<id>` records and direct Taskmarket records resolve to the same identity. Existing source-scoped hashes are recognized and migrated without re-alerting.
+- **Reward normalization:** raw token units are converted only when the source schema explicitly identifies them as six-decimal base units. Taskmarket chain IDs map to USDC/Base (8453) and OUSD/Tempo (4217); campaign alerts show per-entry unit price, while prize pools and bid budgets are labeled as such. Unknown token/chain combinations are not mislabeled as USDC.
 - **Per-source seeding:** the first time a source is seen (tracked by a hashed marker), its current items are recorded silently and at most 3 newest are sent. Enabling Taskmarket later won't flood you.
 - **Isolation & retries:** every source is separate; one shared `requests.Session`; 15 s timeout; max 3 attempts with exponential backoff honoring `Retry-After`.
 - **Telegram failures:** bad token/chat → exit 1, state untouched; transient errors retry next run. First-run seed alerts are only marked seen after successful delivery, so failed sends are retried; intentionally suppressed seed items remain suppressed. Malformed messages are dropped and counted. `python monitor.py --telegram-test` sends one explicit connectivity test without scanning or changing state.
