@@ -224,8 +224,8 @@ class Config:
 
 @dataclass
 class Item:
-    source: str  # source key, also the state-ID prefix (e.g. "nadbounty")
-    badge: str  # display badge, e.g. "[NadBounty]"
+    source: str  # discovery source (not necessarily the original marketplace)
+    badge: str
     uid: str
     title: str
     url: str
@@ -233,7 +233,7 @@ class Item:
     tags: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     created_ts: float | None = None
-    digest: str = ""  # salted hash, set by the orchestrator; the raw uid is never stored or logged
+    digest: str = ""  # salted canonical hash; raw IDs are never stored or logged
 
 
 @dataclass
@@ -435,16 +435,12 @@ def to_number(value: Any) -> float | None:
     return None
 
 
-def usdc_amount(value: Any) -> float | None:
-    """Numeric USDC amount. Whole numbers >= 100,000 are assumed to be raw 6-decimal units."""
+def usdc_amount(value: Any, *, raw: bool = False) -> float | None:
+    """Convert a USDC-like amount; raw six-decimal units are divided only when explicitly declared."""
     number = to_number(value)
     if number is None:
         return None
-    is_raw_int = isinstance(value, int) and not isinstance(value, bool)
-    is_raw_str = isinstance(value, str) and value.strip().isdigit()
-    if (is_raw_int or is_raw_str) and number >= 100_000:
-        return number / 1_000_000
-    return number
+    return number / 1_000_000 if raw else number
 
 
 def fmt_num(number: float) -> str:
@@ -452,7 +448,7 @@ def fmt_num(number: float) -> str:
 
 
 _AMOUNT_RE = re.compile(
-    r"(?:\$\s?(\d[\d,]*(?:\.\d+)?))|(?:(\d[\d,]*(?:\.\d+)?)\s?(usdc|usdt|usd|dai|eth|btc|sats|mon|celo)\b)",
+    r"(?:\$\s?(\d[\d,]*(?:\.\d+)?))|(?:(\d[\d,]*(?:\.\d+)?)\s?(usdc|usdt|usd|ousd|dai|eth|btc|sats|mon|celo)\b)",
     re.IGNORECASE,
 )
 
@@ -478,7 +474,7 @@ def format_reward(
     if isinstance(value, str) and re.search(r"[A-Za-z$€£]", value):
         text = truncate(clean_text(value), 60)
     else:
-        number = usdc_amount(value) if usdc_raw else to_number(value)
+        number = usdc_amount(value, raw=True) if usdc_raw else to_number(value)
         if number is None:
             return None
         text = f"{fmt_num(number)} {cur}".strip() if cur else fmt_num(number)
@@ -489,6 +485,68 @@ def pick_reward(
     d: dict[str, Any], *, currency: str | None = None, network: str | None = None, usdc_raw: bool = False
 ) -> str | None:
     return format_reward(pick(d, REWARD_KEYS), currency=currency, network=network, usdc_raw=usdc_raw)
+
+
+
+def canonical_item_key(item: Item) -> str:
+    """Stable identity shared by discovery feeds that point to the same original task."""
+    uid = clean_text(item.uid)
+    if item.source == "speedbot" and uid.lower().startswith("taskmarket:"):
+        return "taskmarket:" + uid.split(":", 1)[1].lower()
+
+    try:
+        parts = urlsplit(item.url)
+        host = (parts.hostname or "").lower()
+        path = re.sub(r"/+", "/", parts.path or "").rstrip("/")
+    except ValueError:
+        host, path = "", ""
+    if host in {"taskmarket.dev", "www.taskmarket.dev"} and path.lower().startswith("/tasks/"):
+        task_id = path.rsplit("/", 1)[-1].strip().lower()
+        if task_id:
+            return "taskmarket:" + task_id
+
+    # A specific canonical URL is a useful cross-source identity. Ignore tracking
+    # query strings and fragments, but do not collapse generic homepage URLs.
+    if host and path and path != "/":
+        return f"url:{host}{path}"
+    return f"source:{item.source.lower()}:{uid}"
+
+
+def legacy_item_digests(item: Item, hasher: "IdHasher") -> set[str]:
+    """Hashes written by older source-scoped versions, for no-resend state migration."""
+    values = {hasher.digest(item.source, item.uid)}
+    key = canonical_item_key(item)
+    if key.startswith("taskmarket:"):
+        task_id = key.split(":", 1)[1]
+        values.add(hasher.digest("taskmarket", task_id))
+        values.add(hasher.digest("speedbot", f"taskmarket:{task_id}"))
+    return values
+
+
+def taskmarket_reward_fields(d: dict[str, Any]) -> tuple[Any, str, str, bool]:
+    """Return (raw amount, currency, network, is_campaign_unit_price) from Taskmarket's schema."""
+    chain_id = to_number(d.get("chainId"))
+    assets = {
+        8453: ("USDC", "Base"),
+        4217: ("OUSD", "Tempo"),
+    }
+    asset = assets.get(int(chain_id)) if chain_id is not None else None
+    description = clean_text(d.get("description"))
+    if asset is None:
+        match = re.search(r"\\b(USDC|OUSD|USDT|DAI)\\b", description, re.IGNORECASE)
+        currency = match.group(1).upper() if match else "TOKEN"
+        network = f"chain {int(chain_id)}" if chain_id is not None else "network unverified"
+    else:
+        currency, network = asset
+
+    campaign = d.get("campaignCard") if isinstance(d.get("campaignCard"), dict) else {}
+    unit_price = campaign.get("unitPrice")
+    if unit_price not in (None, ""):
+        return unit_price, currency, network, True
+    amount = d.get("netReward")
+    if amount in (None, ""):
+        amount = d.get("reward")
+    return amount, currency, network, False
 
 
 def parse_ts(value: Any) -> float | None:
@@ -734,8 +792,12 @@ def fetch_speedbot(ctx: Context) -> SourceReport:
         if work_type:
             item.tags.append(truncate(work_type, 40))
         if basis == "prize_pool":
+            if item.reward:
+                item.reward = "Prize pool: " + item.reward
             item.notes.append("Prize pool; individual payout is not guaranteed.")
         elif basis == "bid_budget":
+            if item.reward:
+                item.reward = "Listed budget: " + item.reward
             item.notes.append("Listed budget; confirm bid and payment terms at source.")
 
     collect_generic(
@@ -1118,17 +1180,11 @@ def fetch_taskmarket(ctx: Context) -> SourceReport:
         if expiry is not None and expiry <= time.time():
             rep.skip("expired")
             continue
-        amount = usdc_amount(d.get("reward"))
-        if amount is None:
-            rep.skip("no_parseable_reward")
-            continue
-        if amount < minimum:
-            rep.skip("below_min_reward")
-            continue
         raw_description = d.get("description")
         description = clean_text(raw_description)
         first_line = clean_text(str(raw_description).splitlines()[0]) if raw_description else ""
-        title = truncate(clean_text(d.get("title") or d.get("name")) or first_line, 200)
+        title_from_description = re.sub(r"^title\\s*:\\s*", "", first_line, flags=re.IGNORECASE)
+        title = truncate(clean_text(d.get("title") or d.get("name")) or title_from_description, 200)
         if not title:
             rep.skip("no_title")
             continue
@@ -1136,18 +1192,38 @@ def fetch_taskmarket(ctx: Context) -> SourceReport:
         if not task_id:
             rep.skip("no_id")
             continue
+        raw_amount, currency, network, is_campaign = taskmarket_reward_fields(d)
+        amount = usdc_amount(raw_amount, raw=True)
+        if amount is None:
+            rep.skip("no_parseable_reward")
+            continue
+        # The configured floor is denominated in USD. Apply it only to known
+        # USD-pegged assets; never compare an unknown token as though it were USD.
+        if currency in {"USDC", "OUSD", "USDT", "DAI"} and amount < minimum:
+            rep.skip("below_min_reward")
+            continue
+
         tags = [clean_text(d.get("mode"))] if clean_text(d.get("mode")) else []
         tags.extend(clean_text(x) for x in (d.get("tags") or []) if clean_text(x))
         tags.extend(clean_text(x) for x in (d.get("capabilities") or []) if clean_text(x))
         notes = ["Taskmarket task; verify deliverables and eligibility before accepting."]
+        if is_campaign:
+            notes.append("Campaign payout shown is per valid entry; it is not the campaign's total escrow budget.")
+        if re.search(r"\\b(contest|competition|winner|winning submission)\\b", description, re.IGNORECASE):
+            notes.append("Competition/prize: payment depends on being selected; not guaranteed for every submission.")
         if clean_text(d.get("referenceCode")):
             notes.append("Reference: " + clean_text(d.get("referenceCode")))
         if description and title != truncate(description, 200):
             notes.append(truncate(description, 700))
+        reward_text = format_reward(raw_amount, currency=currency, network=network, usdc_raw=True)
+        if reward_text and is_campaign:
+            reward_text = "Per entry: " + reward_text
+        elif reward_text and re.search(r"\\b(contest|competition|winner|winning submission)\\b", description, re.IGNORECASE):
+            reward_text = "Prize pool: " + reward_text
         rep.items.append(Item(
             source="taskmarket", badge="[Taskmarket]", uid=task_id,
             title=title, url=f"https://taskmarket.dev/tasks/{task_id}",
-            reward=format_reward(d.get("reward"), currency="USDC", network="Base", usdc_raw=True),
+            reward=reward_text,
             tags=tags[:8], notes=notes, created_ts=parse_ts(d.get("createdAt")),
         ))
     return rep
@@ -1212,7 +1288,7 @@ def build_registry(cfg: Config) -> list[SourceSpec]:
 
 
 class IdHasher:
-    """Salted SHA-256 of ``salt:source:raw_id`` (truncated). The only form IDs are ever stored in."""
+    """Salted SHA-256 of ``salt:namespace:identity`` (truncated); only hashes are persisted."""
 
     def __init__(self, salt: str) -> None:
         self._salt = salt
@@ -1412,11 +1488,21 @@ def run(cfg: Config, http: Http, state_path: Path, hasher: IdHasher) -> int:
             visible.add(marker)
         fresh: list[Item] = []
         for it in rep.items:
-            it.digest = hasher.digest(it.source, it.uid)
+            canonical_key = canonical_item_key(it)
+            it.digest = hasher.digest("canonical", canonical_key)
             visible.add(it.digest)
-            if it.digest in seen or it.digest in claimed:
+            legacy_digests = legacy_item_digests(it, hasher)
+            visible.update(legacy_digests)
+            already_seen = it.digest in seen or bool(legacy_digests & seen)
+            if already_seen:
+                # Migrate old source-specific hashes to the new cross-source key
+                # without sending the task again.
+                done.append(it.digest)
+                claimed.add(canonical_key)
                 continue
-            claimed.add(it.digest)
+            if canonical_key in claimed:
+                continue
+            claimed.add(canonical_key)
             fresh.append(it)
         seeding = cfg.seed_on_first_run and rep.produces_items and marker not in seen and bool(fresh)
         (seed_pool if seeding else pending).extend(fresh)
