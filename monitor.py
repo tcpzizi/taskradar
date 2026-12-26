@@ -533,7 +533,7 @@ def taskmarket_reward_fields(d: dict[str, Any]) -> tuple[Any, str, str, bool]:
     asset = assets.get(int(chain_id)) if chain_id is not None else None
     description = clean_text(d.get("description"))
     if asset is None:
-        match = re.search(r"\\b(USDC|OUSD|USDT|DAI)\\b", description, re.IGNORECASE)
+        match = re.search(r"\b(USDC|OUSD|USDT|DAI)\b", description, re.IGNORECASE)
         currency = match.group(1).upper() if match else "TOKEN"
         network = f"chain {int(chain_id)}" if chain_id is not None else "network unverified"
     else:
@@ -1183,7 +1183,7 @@ def fetch_taskmarket(ctx: Context) -> SourceReport:
         raw_description = d.get("description")
         description = clean_text(raw_description)
         first_line = clean_text(str(raw_description).splitlines()[0]) if raw_description else ""
-        title_from_description = re.sub(r"^title\\s*:\\s*", "", first_line, flags=re.IGNORECASE)
+        title_from_description = re.sub(r"^title\s*:\s*", "", first_line, flags=re.IGNORECASE)
         title = truncate(clean_text(d.get("title") or d.get("name")) or title_from_description, 200)
         if not title:
             rep.skip("no_title")
